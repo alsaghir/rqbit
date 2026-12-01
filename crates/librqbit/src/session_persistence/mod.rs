@@ -39,15 +39,13 @@ impl SerializedTorrent {
         &self.info_hash
     }
     pub fn into_add_torrent(self) -> anyhow::Result<(AddTorrent<'static>, AddTorrentOptions)> {
+        let trackers: Vec<String> = self.trackers.into_iter().collect();
         let add_torrent = if !self.torrent_bytes.is_empty() {
             AddTorrent::TorrentFileBytes(self.torrent_bytes)
         } else {
-            let magnet = Magnet::from_id20(
-                self.info_hash,
-                self.trackers.into_iter().collect(),
-                self.only_files.clone(),
-            )
-            .to_string();
+            let magnet =
+                Magnet::from_id20(self.info_hash, trackers.clone(), self.only_files.clone())
+                    .to_string();
             AddTorrent::from_url(magnet)
         };
 
@@ -61,6 +59,9 @@ impl SerializedTorrent {
             ),
             only_files: self.only_files,
             disable_dht: self.disable_dht,
+            // The stored list includes edits and additions made since the torrent was added.
+            trackers: Some(trackers),
+            replace_trackers: true,
             overwrite: true,
             ..Default::default()
         };
