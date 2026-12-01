@@ -330,7 +330,6 @@ pub async fn h_add_peers(
     body: Bytes,
 ) -> Result<impl IntoResponse> {
     let handle = state.api.mgr_handle(idx)?;
-    let live = handle.live().ok_or(crate::Error::TorrentIsNotLive)?;
 
     let body =
         std::str::from_utf8(&body).with_status_error(StatusCode::BAD_REQUEST, "invalid utf-8")?;
@@ -339,14 +338,8 @@ pub async fn h_add_peers(
         .split('\n')
         .filter_map(|s| SocketAddr::from_str(s).ok());
 
-    let mut count = 0;
-    for addr in addrs {
-        if live.add_peer_if_not_seen(addr)? {
-            count += 1;
-        }
-    }
-
-    Ok(axum::Json(AddPeersResult { added: count }))
+    let added = handle.add_peers(addrs)?;
+    Ok(axum::Json(AddPeersResult { added }))
 }
 
 #[derive(Default, Deserialize, Debug)]

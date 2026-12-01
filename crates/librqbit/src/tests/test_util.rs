@@ -1,5 +1,6 @@
 use std::{
     io::Write,
+    net::Ipv4Addr,
     path::Path,
     sync::{Arc, Weak},
     time::Duration,
@@ -11,6 +12,8 @@ use parking_lot::RwLock;
 use rand::{Rng, RngExt, SeedableRng, rng};
 use tempfile::TempDir;
 use tracing::{info, trace};
+
+use crate::{SessionOptions, listen::ListenerOptions};
 
 pub fn setup_test_logging() {
     if std::env::var("RUST_LOG").is_err() {
@@ -215,4 +218,18 @@ pub async fn wait_until_i_am_the_last_task() -> anyhow::Result<()> {
         Duration::from_secs(15),
     )
     .await
+}
+
+/// Options for a session reachable only on localhost: no DHT or LSD, listening on a free
+/// port when `listen` is set.
+pub fn local_session_options(listen: bool) -> SessionOptions {
+    SessionOptions {
+        dht: None,
+        disable_local_service_discovery: true,
+        listen: listen.then(|| ListenerOptions {
+            listen_addr: (Ipv4Addr::LOCALHOST, 0).into(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
 }

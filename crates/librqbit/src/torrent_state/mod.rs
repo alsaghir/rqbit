@@ -714,6 +714,24 @@ impl ManagedTorrent {
     pub fn preferred_files(&self) -> Vec<usize> {
         self.shared.preferred_files.read().clone()
     }
+
+    /// Connects to the given peers, in addition to those found by trackers, DHT and LSD.
+    ///
+    /// Returns how many of them were new; peers already known are skipped.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::Error::TorrentIsNotLive`] unless the torrent is live.
+    pub fn add_peers(&self, peers: impl IntoIterator<Item = SocketAddr>) -> crate::Result<usize> {
+        let live = self.live().ok_or(crate::Error::TorrentIsNotLive)?;
+        let mut added = 0;
+        for peer in peers {
+            if live.add_peer_if_not_seen(peer)? {
+                added += 1;
+            }
+        }
+        Ok(added)
+    }
 }
 
 pub type ManagedTorrentHandle = Arc<ManagedTorrent>;
