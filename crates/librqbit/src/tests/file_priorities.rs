@@ -1,4 +1,4 @@
-use std::{net::Ipv4Addr, num::NonZeroU32, ops::Range, sync::Arc, time::Duration};
+use std::{num::NonZeroU32, ops::Range, sync::Arc, time::Duration};
 
 use anyhow::Context;
 use tempfile::TempDir;
@@ -6,11 +6,11 @@ use tokio::time::timeout;
 
 use crate::{
     AddTorrent, AddTorrentOptions, CreateTorrentOptions, PeerConnectionOptions, Session,
-    SessionOptions, create_torrent, limits::LimitsConfig, listen::ListenerOptions,
-    spawn_utils::BlockingSpawner, torrent_state::ManagedTorrentHandle,
+    create_torrent, limits::LimitsConfig, spawn_utils::BlockingSpawner,
+    torrent_state::ManagedTorrentHandle,
 };
 
-use super::test_util::create_default_random_dir_with_torrents;
+use super::test_util::{create_default_random_dir_with_torrents, local_session_options};
 
 const TIMEOUT: Duration = Duration::from_secs(30);
 const PIECE_LENGTH: u32 = 1024;
@@ -39,7 +39,8 @@ async fn swarm() -> anyhow::Result<Swarm> {
     )
     .await?;
 
-    let seeder = Session::new_with_opts(seed_files.path().into(), session_options(true)).await?;
+    let seeder =
+        Session::new_with_opts(seed_files.path().into(), local_session_options(true)).await?;
     seeder
         .add_torrent(
             AddTorrent::from_bytes(torrent.as_bytes()?),
@@ -60,7 +61,8 @@ async fn swarm() -> anyhow::Result<Swarm> {
         .await?;
 
     let leech_files = TempDir::with_prefix("priorities_leech")?;
-    let leecher = Session::new_with_opts(leech_files.path().into(), session_options(false)).await?;
+    let leecher =
+        Session::new_with_opts(leech_files.path().into(), local_session_options(false)).await?;
     let handle = leecher
         .add_torrent(
             AddTorrent::from_bytes(torrent.as_bytes()?),
@@ -86,18 +88,6 @@ async fn swarm() -> anyhow::Result<Swarm> {
         leecher,
         handle,
     })
-}
-
-fn session_options(listen: bool) -> SessionOptions {
-    SessionOptions {
-        dht: None,
-        disable_local_service_discovery: true,
-        listen: listen.then(|| ListenerOptions {
-            listen_addr: (Ipv4Addr::LOCALHOST, 0).into(),
-            ..Default::default()
-        }),
-        ..Default::default()
-    }
 }
 
 fn piece_range(handle: &ManagedTorrentHandle, name: &str) -> anyhow::Result<(usize, Range<usize>)> {

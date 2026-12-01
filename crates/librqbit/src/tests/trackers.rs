@@ -19,11 +19,11 @@ use url::Url;
 
 use crate::{
     AddTorrent, AddTorrentOptions, AnnounceResult, Announced, CreateTorrentOptions, Session,
-    SessionOptions, SessionPersistenceConfig, create_torrent, listen::ListenerOptions,
-    spawn_utils::BlockingSpawner, torrent_state::ManagedTorrentHandle,
+    SessionOptions, SessionPersistenceConfig, create_torrent, spawn_utils::BlockingSpawner,
+    torrent_state::ManagedTorrentHandle,
 };
 
-use super::test_util::create_default_random_dir_with_torrents;
+use super::test_util::{create_default_random_dir_with_torrents, local_session_options};
 
 const TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -114,16 +114,10 @@ async fn seed(
 
 fn session_options(state: Option<&TempDir>) -> SessionOptions {
     SessionOptions {
-        dht: None,
         persistence: state.map(|state| SessionPersistenceConfig::Json {
             folder: Some(state.path().to_owned()),
         }),
-        disable_local_service_discovery: true,
-        listen: Some(ListenerOptions {
-            listen_addr: (Ipv4Addr::LOCALHOST, 0).into(),
-            ..Default::default()
-        }),
-        ..Default::default()
+        ..local_session_options(true)
     }
 }
 
