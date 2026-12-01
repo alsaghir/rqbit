@@ -4,6 +4,7 @@ mod e2e_have;
 mod e2e_padded_files;
 mod e2e_stream;
 mod fake_peer;
+mod file_priorities;
 pub mod test_util;
 mod torrent_options;
 mod trackers;
