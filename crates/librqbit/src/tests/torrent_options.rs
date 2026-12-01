@@ -10,8 +10,9 @@ use tempfile::TempDir;
 use tokio::time::timeout;
 
 use crate::{
-    AddTorrent, AddTorrentOptions, CreateTorrentOptions, Session, SessionOptions, create_torrent,
-    listen::ListenerOptions, spawn_utils::BlockingSpawner, torrent_state::ManagedTorrentHandle,
+    AddTorrent, AddTorrentOptions, CreateTorrentOptions, Session, SessionOptions,
+    SessionPersistenceConfig, create_torrent, listen::ListenerOptions,
+    spawn_utils::BlockingSpawner, torrent_state::ManagedTorrentHandle,
 };
 
 use super::test_util::create_default_random_dir_with_torrents;
@@ -124,5 +125,50 @@ async fn upload_limit_set_on_a_live_torrent_throttles_it() -> anyhow::Result<()>
         elapsed >= paced,
         "downloaded in {elapsed:?}, faster than the {paced:?} the upload limit allows"
     );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn dht_opt_out_survives_a_session_restart() -> anyhow::Result<()> {
+    let files = create_default_random_dir_with_torrents(1, 4096, Some("torrent_options_dht"));
+    let torrent = create_torrent(
+        files.path(),
+        CreateTorrentOptions::default(),
+        &BlockingSpawner::new(1),
+    )
+    .await?;
+    let state = TempDir::with_prefix("torrent_options_state")?;
+    let options = || SessionOptions {
+        persistence: Some(SessionPersistenceConfig::Json {
+            folder: Some(state.path().to_owned()),
+        }),
+        ..session_options()
+    };
+
+    let session = Session::new_with_opts(files.path().into(), options()).await?;
+    let handle = session
+        .add_torrent(
+            AddTorrent::from_bytes(torrent.as_bytes()?),
+            Some(AddTorrentOptions {
+                paused: true,
+                disable_dht: true,
+                output_folder: Some(files.path().to_str().unwrap().to_owned()),
+                overwrite: true,
+                ..Default::default()
+            }),
+        )
+        .await?
+        .into_handle()
+        .unwrap();
+    assert!(!handle.shared().is_dht_enabled());
+    session.stop().await;
+    drop(handle);
+    drop(session);
+
+    let restored = Session::new_with_opts(files.path().into(), options()).await?;
+    let handle = restored
+        .get(torrent.info_hash().into())
+        .context("torrent restored")?;
+    assert!(!handle.shared().is_dht_enabled());
     Ok(())
 }

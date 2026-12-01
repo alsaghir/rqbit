@@ -10,7 +10,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::Weak;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::Context;
@@ -189,6 +189,7 @@ pub struct ManagedTorrentShared {
     /// Per-torrent rate limits. Changes take effect immediately, also while the torrent is live,
     /// and are kept across pause and resume.
     pub ratelimits: Limits,
+    pub(crate) dht_enabled: AtomicBool,
     pub(crate) connector: Arc<StreamConnector>,
     pub(crate) storage_factory: BoxStorageFactory,
     pub(crate) session: Weak<Session>,
@@ -200,6 +201,16 @@ pub struct ManagedTorrentShared {
 }
 
 impl ManagedTorrentShared {
+    /// Whether peers for this torrent are looked up on the DHT. Private torrents never are.
+    pub fn is_dht_enabled(&self) -> bool {
+        self.dht_enabled.load(Ordering::Relaxed)
+    }
+
+    /// Enables or disables DHT peer lookup. Takes effect the next time the torrent starts.
+    pub fn set_dht_enabled(&self, enabled: bool) {
+        self.dht_enabled.store(enabled, Ordering::Relaxed);
+    }
+
     pub(crate) fn client_name_and_version(&self) -> &str {
         &self.client_name_and_version
     }
