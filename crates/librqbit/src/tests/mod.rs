@@ -5,3 +5,4 @@ mod e2e_padded_files;
 mod e2e_stream;
 mod fake_peer;
 pub mod test_util;
+mod torrent_options;
