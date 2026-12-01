@@ -5,6 +5,7 @@ pub mod stats;
 mod streaming;
 pub mod utils;
 
+use std::collections::HashMap;
 use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -29,6 +30,7 @@ pub use live::*;
 use parking_lot::RwLock;
 
 use tokio::sync::Notify;
+use tokio::sync::watch;
 use tokio::time::timeout;
 use tokio_stream::StreamExt;
 use tokio_util::sync::CancellationToken;
@@ -36,6 +38,7 @@ use tracing::debug;
 use tracing::debug_span;
 use tracing::trace;
 use tracing::warn;
+use tracker_comms::{TrackerStatus, TrackerStatuses};
 
 use crate::Session;
 use crate::chunk_tracker::ChunkTracker;
@@ -182,7 +185,9 @@ pub struct ManagedTorrentShared {
     pub id: TorrentId,
     pub info_hash: Id20,
     pub(crate) spawner: BlockingSpawner,
-    pub trackers: HashSet<url::Url>,
+    /// The torrent's own trackers; announcers follow changes while the torrent is live.
+    pub(crate) trackers: watch::Sender<HashSet<url::Url>>,
+    pub(crate) tracker_statuses: TrackerStatuses,
     pub peer_id: Id20,
     pub span: tracing::Span,
     pub(crate) options: ManagedTorrentOptions,
@@ -201,6 +206,16 @@ pub struct ManagedTorrentShared {
 }
 
 impl ManagedTorrentShared {
+    /// The torrent's own trackers, without the session-wide ones.
+    pub fn trackers(&self) -> HashSet<url::Url> {
+        self.trackers.borrow().clone()
+    }
+
+    /// Announce state of each tracker announced to at least once; kept across pause and resume.
+    pub fn tracker_statuses(&self) -> HashMap<url::Url, TrackerStatus> {
+        self.tracker_statuses.snapshot()
+    }
+
     /// Whether peers for this torrent are looked up on the DHT. Private torrents never are.
     pub fn is_dht_enabled(&self) -> bool {
         self.dht_enabled.load(Ordering::Relaxed)
