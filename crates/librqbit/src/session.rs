@@ -1397,6 +1397,7 @@ impl Session {
                 storage_factory,
                 ratelimits: Limits::new(opts.ratelimits),
                 dht_enabled: AtomicBool::new(!opts.disable_dht),
+                preferred_files: Default::default(),
                 options: ManagedTorrentOptions {
                     force_tracker_interval: opts.force_tracker_interval,
                     peer_connect_timeout: peer_opts.connect_timeout,

@@ -195,6 +195,8 @@ pub struct ManagedTorrentShared {
     /// and are kept across pause and resume.
     pub ratelimits: Limits,
     pub(crate) dht_enabled: AtomicBool,
+    /// Files downloaded before all others, most wanted first; kept across pause and resume.
+    pub(crate) preferred_files: RwLock<Vec<usize>>,
     pub(crate) connector: Arc<StreamConnector>,
     pub(crate) storage_factory: BoxStorageFactory,
     pub(crate) session: Weak<Session>,
@@ -672,6 +674,45 @@ impl ManagedTorrent {
 
         g.only_files = Some(only_files.iter().copied().collect());
         Ok(())
+    }
+
+    /// Downloads the given files before all others, most wanted first.
+    ///
+    /// `files` are indices into the torrent's file list; the remaining files follow in name
+    /// order. Within every file the first and last pieces are fetched before the rest. Takes
+    /// effect immediately and is kept across pause and resume; an empty list restores the
+    /// default name order.
+    ///
+    /// # Errors
+    ///
+    /// If the torrent's metadata is not resolved yet or an index is not one of its files.
+    pub fn set_preferred_files(&self, files: &[usize]) -> anyhow::Result<()> {
+        let metadata = self.metadata.load();
+        let metadata = metadata.as_ref().context("torrent is not resolved")?;
+        let file_count = metadata.file_infos.len();
+        let mut seen = HashSet::with_capacity(files.len());
+        let mut preferred = Vec::with_capacity(files.len());
+        for &file in files {
+            if file >= file_count {
+                bail!("file index {file} is out of range, the torrent has {file_count} files");
+            }
+            if seen.insert(file) {
+                preferred.push(file);
+            }
+        }
+
+        // Stored before looking at the state, so a torrent going live meanwhile picks it up.
+        let file_priorities = live::file_priorities(&metadata.file_infos, &preferred);
+        *self.shared.preferred_files.write() = preferred;
+        if let ManagedTorrentState::Live(live) = &self.locked.read().state {
+            live.set_file_priorities(file_priorities);
+        }
+        Ok(())
+    }
+
+    /// The files downloaded before all others, as set by [`Self::set_preferred_files`].
+    pub fn preferred_files(&self) -> Vec<usize> {
+        self.shared.preferred_files.read().clone()
     }
 }
 

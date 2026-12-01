@@ -95,7 +95,7 @@ use crate::{
     session_stats::SessionStats,
     stream_connect::ConnectionKind,
     torrent_state::{peer::Peer, utils::atomic_inc},
-    type_aliases::{BF, FilePriorities, FileStorage, PeerHandle},
+    type_aliases::{BF, FileInfos, FilePriorities, FileStorage, PeerHandle},
 };
 
 use self::{
@@ -119,6 +119,19 @@ use super::{
 
 fn make_piece_bitfield(lengths: &Lengths) -> BF {
     BF::from_boxed_slice(vec![0; lengths.piece_bitfield_bytes()].into_boxed_slice())
+}
+
+/// The order files are downloaded in: `preferred` first, as given, then the rest by name,
+/// because many torrents list their files in random order.
+///
+/// `preferred` holds distinct, valid file indices.
+pub(crate) fn file_priorities(file_infos: &FileInfos, preferred: &[usize]) -> FilePriorities {
+    let preferred_set: HashSet<usize> = preferred.iter().copied().collect();
+    let mut rest: Vec<usize> = (0..file_infos.len())
+        .filter(|id| !preferred_set.contains(id))
+        .collect();
+    rest.sort_unstable_by_key(|id| file_infos[*id].relative_filename.as_path());
+    preferred.iter().copied().chain(rest).collect()
 }
 
 pub(crate) struct TorrentStateLocked {
@@ -241,19 +254,10 @@ impl TorrentStateLive {
         let have_bytes = paused.chunk_tracker.get_hns().have_bytes;
         let lengths = *paused.chunk_tracker.get_lengths();
 
-        // TODO: make it configurable
-        let file_priorities = {
-            let mut pri = (0..paused.metadata.file_infos.len()).collect::<Vec<usize>>();
-            // sort by filename, cause many torrents have random sort order.
-            pri.sort_unstable_by_key(|id| {
-                paused
-                    .metadata
-                    .file_infos
-                    .get(*id)
-                    .map(|fi| fi.relative_filename.as_path())
-            });
-            pri
-        };
+        let file_priorities = file_priorities(
+            &paused.metadata.file_infos,
+            &paused.shared.preferred_files.read(),
+        );
 
         let (have_broadcast_tx, _) = tokio::sync::broadcast::channel(128);
 
@@ -803,6 +807,10 @@ impl TorrentStateLive {
             warn!(id=self.shared.id, info_hash=?self.shared.info_hash, "there's nowhere to send fatal error, receiver is dead");
         }
         Err(res)
+    }
+
+    pub(crate) fn set_file_priorities(&self, file_priorities: FilePriorities) {
+        self.lock_write("set_file_priorities").file_priorities = file_priorities;
     }
 
     pub(crate) fn update_only_files(&self, only_files: &HashSet<usize>) -> anyhow::Result<()> {
