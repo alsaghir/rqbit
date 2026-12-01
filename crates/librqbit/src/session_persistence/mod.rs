@@ -30,6 +30,8 @@ pub struct SerializedTorrent {
     output_folder: PathBuf,
     only_files: Option<Vec<usize>>,
     is_paused: bool,
+    #[serde(default)]
+    disable_dht: bool,
 }
 
 impl SerializedTorrent {
@@ -58,6 +60,7 @@ impl SerializedTorrent {
                     .to_owned(),
             ),
             only_files: self.only_files,
+            disable_dht: self.disable_dht,
             overwrite: true,
             ..Default::default()
         };

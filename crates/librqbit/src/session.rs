@@ -6,7 +6,7 @@ use std::{
     path::{Component, Path, PathBuf},
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -280,6 +280,10 @@ pub struct AddTorrentOptions {
 
     #[serde(default)]
     pub disable_trackers: bool,
+
+    /// Don't look up peers for this torrent on the DHT. Private torrents never use it.
+    #[serde(default)]
+    pub disable_dht: bool,
 
     #[serde(default)]
     pub ratelimits: LimitsConfig,
@@ -1250,6 +1254,7 @@ impl Session {
                 opts.force_tracker_interval,
                 opts.initial_peers.clone().unwrap_or_default(),
                 private,
+                !opts.disable_dht,
             )
         };
 
@@ -1366,6 +1371,7 @@ impl Session {
                 peer_id: self.peer_id,
                 storage_factory,
                 ratelimits: Limits::new(opts.ratelimits),
+                dht_enabled: AtomicBool::new(!opts.disable_dht),
                 options: ManagedTorrentOptions {
                     force_tracker_interval: opts.force_tracker_interval,
                     peer_connect_timeout: peer_opts.connect_timeout,
@@ -1541,10 +1547,12 @@ impl Session {
             t.shared().options.force_tracker_interval,
             t.shared().options.initial_peers.clone(),
             is_private,
+            t.shared().is_dht_enabled(),
         )
     }
 
     // Get a peer stream from both DHT and trackers.
+    #[allow(clippy::too_many_arguments)]
     fn make_peer_rx(
         self: &Arc<Self>,
         info_hash: Id20,
@@ -1553,8 +1561,9 @@ impl Session {
         force_tracker_interval: Option<Duration>,
         initial_peers: Vec<SocketAddr>,
         is_private: bool,
+        dht: bool,
     ) -> Option<PeerStream> {
-        let dht_rx = if is_private {
+        let dht_rx = if is_private || !dht {
             None
         } else {
             self.dht.as_ref().map(|dht| {
