@@ -1359,6 +1359,7 @@ impl Session {
                 spawner: self.spawner.clone(),
                 peer_id: self.peer_id,
                 storage_factory,
+                ratelimits: Limits::new(opts.ratelimits),
                 options: ManagedTorrentOptions {
                     force_tracker_interval: opts.force_tracker_interval,
                     peer_connect_timeout: peer_opts.connect_timeout,
@@ -1366,7 +1367,6 @@ impl Session {
                     peer_max_request_window: peer_opts.max_request_window,
                     allow_overwrite: opts.overwrite,
                     output_folder,
-                    ratelimits: opts.ratelimits,
                     initial_peers: opts.initial_peers.clone().unwrap_or_default(),
                     peer_limit: opts.peer_limit.or(self.peer_limit),
                     #[cfg(feature = "disable-upload")]
