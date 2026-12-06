@@ -34,6 +34,7 @@ const REJECTING: &[u8] = b"d14:failure reason12:unregisterede";
 struct Tracker {
     url: Url,
     announces: Arc<AtomicUsize>,
+    requests: Arc<parking_lot::Mutex<Vec<String>>>,
 }
 
 impl Tracker {
@@ -41,10 +42,13 @@ impl Tracker {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
         let url = format!("http://{}/announce", listener.local_addr()?).parse()?;
         let announces = Arc::new(AtomicUsize::new(0));
+        let requests = Arc::new(parking_lot::Mutex::new(Vec::new()));
         let counter = Arc::clone(&announces);
+        let log = Arc::clone(&requests);
         tokio::spawn(async move {
             while let Ok((mut stream, _)) = listener.accept().await {
                 counter.fetch_add(1, Ordering::SeqCst);
+                let log = Arc::clone(&log);
                 tokio::spawn(async move {
                     let mut request = Vec::new();
                     let mut chunk = [0; 1024];
@@ -52,6 +56,11 @@ impl Tracker {
                         let n = stream.read(&mut chunk).await?;
                         anyhow::ensure!(n > 0, "connection closed mid-request");
                         request.extend_from_slice(&chunk[..n]);
+                    }
+                    if let Ok(text) = std::str::from_utf8(&request)
+                        && let Some(line) = text.lines().next()
+                    {
+                        log.lock().push(line.to_owned());
                     }
                     let head = format!(
                         "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -63,11 +72,19 @@ impl Tracker {
                 });
             }
         });
-        Ok(Self { url, announces })
+        Ok(Self {
+            url,
+            announces,
+            requests,
+        })
     }
 
     fn announces(&self) -> usize {
         self.announces.load(Ordering::SeqCst)
+    }
+
+    fn requests(&self) -> Vec<String> {
+        self.requests.lock().clone()
     }
 }
 
@@ -238,5 +255,66 @@ async fn edited_trackers_survive_a_session_restart() -> anyhow::Result<()> {
         Session::new_with_opts(files.path().into(), session_options(Some(&state))).await?;
     let handle = restored.get(info_hash.into()).context("torrent restored")?;
     assert_eq!(handle.shared().trackers(), HashSet::from([new.url.clone()]));
+    Ok(())
+}
+
+fn query_param<'a>(request_line: &'a str, name: &str) -> Option<&'a str> {
+    let target = request_line.split_whitespace().nth(1)?;
+    let query = target.split_once('?')?.1;
+    query.split('&').find_map(|pair| {
+        let (k, v) = pair.split_once('=')?;
+        (k == name).then_some(v)
+    })
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pausing_a_torrent_sends_a_stopped_announce_with_the_same_key() -> anyhow::Result<()> {
+    let tracker = Tracker::start(ACCEPTING).await?;
+    let seeding = seed(&[&tracker], false, None).await?;
+    wait_for(|| last_result(&seeding.handle, &tracker).is_some()).await?;
+
+    seeding.session.pause(&seeding.handle).await?;
+
+    let requests = tracker.requests();
+    assert_eq!(requests.len(), 2, "requests: {requests:?}");
+    assert_eq!(query_param(&requests[0], "event"), Some("started"));
+    assert_eq!(query_param(&requests[1], "event"), Some("stopped"));
+    assert_eq!(query_param(&requests[1], "numwant"), Some("0"));
+    assert_eq!(
+        query_param(&requests[0], "key"),
+        query_param(&requests[1], "key"),
+        "stopped announce must reuse the started announce key"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn deleting_a_live_torrent_sends_a_stopped_announce() -> anyhow::Result<()> {
+    let tracker = Tracker::start(ACCEPTING).await?;
+    let seeding = seed(&[&tracker], false, None).await?;
+    wait_for(|| last_result(&seeding.handle, &tracker).is_some()).await?;
+
+    seeding
+        .session
+        .delete(seeding.handle.id().into(), false)
+        .await?;
+
+    let requests = tracker.requests();
+    assert_eq!(requests.len(), 2, "requests: {requests:?}");
+    assert_eq!(query_param(&requests[1], "event"), Some("stopped"));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stopping_a_session_sends_a_stopped_announce() -> anyhow::Result<()> {
+    let tracker = Tracker::start(ACCEPTING).await?;
+    let seeding = seed(&[&tracker], false, None).await?;
+    wait_for(|| last_result(&seeding.handle, &tracker).is_some()).await?;
+
+    seeding.session.stop().await;
+
+    let requests = tracker.requests();
+    assert_eq!(requests.len(), 2, "requests: {requests:?}");
+    assert_eq!(query_param(&requests[1], "event"), Some("stopped"));
     Ok(())
 }

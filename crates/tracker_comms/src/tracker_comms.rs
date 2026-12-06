@@ -177,6 +177,7 @@ impl TrackerComms {
     pub fn start(
         info_hash: Id20,
         peer_id: Id20,
+        key: u32,
         mut trackers: watch::Receiver<HashSet<Url>>,
         effective: impl Fn(&HashSet<Url>) -> HashSet<Url> + Send + 'static,
         statuses: TrackerStatuses,
@@ -207,7 +208,7 @@ impl TrackerComms {
                 tx,
                 announce_port,
                 reqwest_client,
-                key: rand::random(),
+                key,
                 statuses,
             });
             let mut running: HashMap<Url, CancellationToken> = HashMap::new();
@@ -264,6 +265,65 @@ impl TrackerComms {
         };
 
         Some(s.boxed())
+    }
+
+    /// Sends a best-effort `stopped` announce to each tracker in `trackers`, bounded by `timeout`.
+    ///
+    /// Failures and timeouts are logged and ignored so stopping a torrent or session never blocks
+    /// on unreachable trackers.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn announce_stopped(
+        info_hash: Id20,
+        peer_id: Id20,
+        key: u32,
+        announce_port: u16,
+        stats: TrackerCommsStats,
+        trackers: impl IntoIterator<Item = Url>,
+        reqwest_client: &reqwest::Client,
+        udp_client: &UdpTrackerClient,
+        timeout: Duration,
+    ) {
+        let requests = trackers
+            .into_iter()
+            .filter_map(SupportedTracker::new)
+            .map(|tracker| {
+                let stats_ref = &stats;
+                async move {
+                    match tracker {
+                        SupportedTracker::Http(url) => {
+                            if let Err(error) = announce_stopped_http(
+                                &url,
+                                &info_hash,
+                                &peer_id,
+                                key,
+                                announce_port,
+                                stats_ref,
+                                reqwest_client,
+                            )
+                            .await
+                            {
+                                debug!(%url, ?info_hash, "stopped announce failed: {error:#}");
+                            }
+                        }
+                        SupportedTracker::Udp(url) => {
+                            if let Err(error) = announce_stopped_udp(
+                                &url,
+                                info_hash,
+                                peer_id,
+                                key,
+                                announce_port,
+                                stats_ref,
+                                udp_client,
+                            )
+                            .await
+                            {
+                                debug!(%url, ?info_hash, "stopped announce failed: {error:#}");
+                            }
+                        }
+                    }
+                }
+            });
+        let _ = tokio::time::timeout(timeout, futures::future::join_all(requests)).await;
     }
 
     fn add_tracker(
@@ -524,4 +584,82 @@ impl TrackerComms {
             }
         }
     }
+}
+
+async fn announce_stopped_http(
+    tracker_url: &Url,
+    info_hash: &Id20,
+    peer_id: &Id20,
+    key: u32,
+    announce_port: u16,
+    stats: &TrackerCommsStats,
+    reqwest_client: &reqwest::Client,
+) -> anyhow::Result<()> {
+    let request = tracker_comms_http::TrackerRequest {
+        info_hash,
+        peer_id,
+        port: announce_port,
+        uploaded: stats.uploaded_bytes,
+        downloaded: stats.downloaded_bytes,
+        left: stats.get_left_to_download_bytes(),
+        compact: true,
+        no_peer_id: false,
+        event: Some(tracker_comms_http::TrackerRequestEvent::Stopped),
+        ip: None,
+        numwant: Some(0),
+        key: Some(key),
+        trackerid: None,
+    };
+    let mut url = tracker_url.clone();
+    let mut queries = request.as_querystring();
+    if let Some(url_query) = url.query() {
+        queries.push_str(&format!("&{url_query}"));
+    }
+    url.set_query(Some(&queries));
+    let response = reqwest_client.get(url).send().await?;
+    if !response.status().is_success() {
+        bail!("tracker responded with {:?}", response.status());
+    }
+    Ok(())
+}
+
+async fn announce_stopped_udp(
+    url: &Url,
+    info_hash: Id20,
+    peer_id: Id20,
+    key: u32,
+    announce_port: u16,
+    stats: &TrackerCommsStats,
+    udp_client: &UdpTrackerClient,
+) -> anyhow::Result<()> {
+    let (host, port) = (
+        url.host().context("missing host")?,
+        url.port().context("missing port")?,
+    );
+    let addrs = udp_tracker_to_socket_addrs(host, port).await?;
+    let fields = || tracker_comms_udp::AnnounceFields {
+        info_hash,
+        peer_id,
+        downloaded: stats.downloaded_bytes,
+        left: stats.get_left_to_download_bytes(),
+        uploaded: stats.uploaded_bytes,
+        event: tracker_comms_udp::EVENT_STOPPED,
+        key,
+        port: announce_port,
+    };
+    match addrs {
+        UdpTrackerResolveResult::One(addr) => {
+            udp_client.announce(addr, fields()).await?;
+        }
+        UdpTrackerResolveResult::Two(v4, v6) => {
+            let (r4, r6) = tokio::join!(
+                udp_client.announce(v4.into(), fields()),
+                udp_client.announce(v6.into(), fields()),
+            );
+            if r4.is_err() && r6.is_err() {
+                r4?;
+            }
+        }
+    }
+    Ok(())
 }

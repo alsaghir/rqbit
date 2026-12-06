@@ -188,6 +188,8 @@ pub struct ManagedTorrentShared {
     /// The torrent's own trackers; announcers follow changes while the torrent is live.
     pub(crate) trackers: watch::Sender<HashSet<url::Url>>,
     pub(crate) tracker_statuses: TrackerStatuses,
+    /// Stable per-torrent tracker `key` so `started` and `stopped` announces match.
+    pub(crate) tracker_key: u32,
     pub peer_id: Id20,
     pub span: tracing::Span,
     pub(crate) options: ManagedTorrentOptions,

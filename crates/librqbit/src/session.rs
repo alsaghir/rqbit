@@ -1084,11 +1084,16 @@ impl Session {
             .values()
             .cloned()
             .collect::<Vec<_>>();
+        let stopped: Vec<_> = torrents
+            .iter()
+            .filter_map(|torrent| self.stopped_announce_snapshot(torrent))
+            .collect();
         for torrent in torrents {
             if let Err(e) = torrent.pause() {
                 debug!("error pausing torrent: {e:#}");
             }
         }
+        futures::future::join_all(stopped.into_iter().map(|snap| self.send_stopped(snap))).await;
         self.cancellation_token.cancel();
         // this sucks, but hopefully will be enough
         tokio::time::sleep(Duration::from_secs(1)).await;
@@ -1262,10 +1267,12 @@ impl Session {
         // tracker status, also when it is the stream that resolves a magnet.
         let (trackers_tx, _) = watch::channel(trackers.iter().cloned().collect::<HashSet<_>>());
         let tracker_statuses = TrackerStatuses::default();
+        let tracker_key: u32 = rand::random();
 
         let make_peer_rx = || {
             self.make_peer_rx(
                 info_hash,
+                tracker_key,
                 trackers_tx.subscribe(),
                 tracker_statuses.clone(),
                 !opts.paused && !opts.list_only,
@@ -1398,6 +1405,7 @@ impl Session {
                 info_hash,
                 trackers: trackers_tx,
                 tracker_statuses,
+                tracker_key,
                 spawner: self.spawner.clone(),
                 peer_id: self.peer_id,
                 storage_factory,
@@ -1502,8 +1510,12 @@ impl Session {
             .remove(&id)
             .with_context(|| format!("torrent with id {id} did not exist"))?;
 
+        let stopped = self.stopped_announce_snapshot(&removed);
         if let Err(e) = removed.pause() {
             debug!("error pausing torrent before deletion: {e:#}")
+        }
+        if let Some(snap) = stopped {
+            self.send_stopped(snap).await;
         }
 
         let metadata = removed.metadata.load_full().expect("TODO");
@@ -1574,6 +1586,7 @@ impl Session {
         let is_private = t.with_metadata(|m| m.info.info().private).unwrap_or(false);
         self.make_peer_rx(
             t.info_hash(),
+            t.shared().tracker_key,
             t.shared().trackers.subscribe(),
             t.shared().tracker_statuses.clone(),
             announce,
@@ -1615,6 +1628,7 @@ impl Session {
     fn make_peer_rx(
         self: &Arc<Self>,
         info_hash: Id20,
+        tracker_key: u32,
         trackers: watch::Receiver<HashSet<url::Url>>,
         tracker_statuses: TrackerStatuses,
         announce: bool,
@@ -1646,6 +1660,7 @@ impl Session {
         let tracker_rx = TrackerComms::start(
             info_hash,
             self.peer_id,
+            tracker_key,
             trackers,
             self.effective_trackers(is_private),
             tracker_statuses,
@@ -1678,8 +1693,57 @@ impl Session {
         }
     }
 
+    fn stopped_announce_snapshot(
+        &self,
+        handle: &ManagedTorrentHandle,
+    ) -> Option<(Id20, u32, tracker_comms::TrackerCommsStats, Vec<url::Url>)> {
+        if handle.live().is_none() || self.disable_trackers {
+            return None;
+        }
+        let urls: Vec<_> = handle.shared().tracker_statuses().into_keys().collect();
+        if urls.is_empty() {
+            return None;
+        }
+        let stats = handle.stats();
+        let comms_stats = tracker_comms::TrackerCommsStats {
+            downloaded_bytes: stats.progress_bytes,
+            total_bytes: stats.total_bytes,
+            uploaded_bytes: stats.uploaded_bytes,
+            torrent_state: tracker_comms::TrackerCommsStatsState::Paused,
+        };
+        Some((
+            handle.info_hash(),
+            handle.shared().tracker_key,
+            comms_stats,
+            urls,
+        ))
+    }
+
+    async fn send_stopped(
+        &self,
+        (info_hash, key, stats, urls): (Id20, u32, tracker_comms::TrackerCommsStats, Vec<url::Url>),
+    ) {
+        const STOP_ANNOUNCE_TIMEOUT: Duration = Duration::from_secs(2);
+        TrackerComms::announce_stopped(
+            info_hash,
+            self.peer_id,
+            key,
+            self.announce_port().unwrap_or(4240),
+            stats,
+            urls,
+            &self.reqwest_client,
+            &self.udp_tracker_client,
+            STOP_ANNOUNCE_TIMEOUT,
+        )
+        .await;
+    }
+
     pub async fn pause(&self, handle: &ManagedTorrentHandle) -> anyhow::Result<()> {
+        let stopped = self.stopped_announce_snapshot(handle);
         handle.pause()?;
+        if let Some(snap) = stopped {
+            self.send_stopped(snap).await;
+        }
         self.try_update_persistence_metadata(handle).await;
         Ok(())
     }
