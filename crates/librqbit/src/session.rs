@@ -1267,6 +1267,7 @@ impl Session {
         // tracker status, also when it is the stream that resolves a magnet.
         let (trackers_tx, _) = watch::channel(trackers.iter().cloned().collect::<HashSet<_>>());
         let tracker_statuses = TrackerStatuses::default();
+        let (reannounce_tx, _) = tokio::sync::broadcast::channel(16);
         let tracker_key: u32 = rand::random();
 
         let make_peer_rx = || {
@@ -1275,6 +1276,7 @@ impl Session {
                 tracker_key,
                 trackers_tx.subscribe(),
                 tracker_statuses.clone(),
+                reannounce_tx.subscribe(),
                 !opts.paused && !opts.list_only,
                 opts.force_tracker_interval,
                 opts.initial_peers.clone().unwrap_or_default(),
@@ -1405,6 +1407,7 @@ impl Session {
                 info_hash,
                 trackers: trackers_tx,
                 tracker_statuses,
+                reannounce: reannounce_tx,
                 tracker_key,
                 spawner: self.spawner.clone(),
                 peer_id: self.peer_id,
@@ -1589,6 +1592,7 @@ impl Session {
             t.shared().tracker_key,
             t.shared().trackers.subscribe(),
             t.shared().tracker_statuses.clone(),
+            t.shared().reannounce.subscribe(),
             announce,
             t.shared().options.force_tracker_interval,
             t.shared().options.initial_peers.clone(),
@@ -1631,6 +1635,7 @@ impl Session {
         tracker_key: u32,
         trackers: watch::Receiver<HashSet<url::Url>>,
         tracker_statuses: TrackerStatuses,
+        reannounce: tokio::sync::broadcast::Receiver<Option<url::Url>>,
         announce: bool,
         force_tracker_interval: Option<Duration>,
         initial_peers: Vec<SocketAddr>,
@@ -1664,6 +1669,7 @@ impl Session {
             trackers,
             self.effective_trackers(is_private),
             tracker_statuses,
+            reannounce,
             Box::new(tracker_rx_stats),
             force_tracker_interval,
             self.announce_port().unwrap_or(4240),

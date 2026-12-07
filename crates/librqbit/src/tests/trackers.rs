@@ -318,3 +318,28 @@ async fn stopping_a_session_sends_a_stopped_announce() -> anyhow::Result<()> {
     assert_eq!(query_param(&requests[1], "event"), Some("stopped"));
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn manual_reannounce_wakes_one_or_all_sleeping_trackers() -> anyhow::Result<()> {
+    let first = Tracker::start(ACCEPTING).await?;
+    let second = Tracker::start(ACCEPTING).await?;
+    let seeding = seed(&[&first, &second], false, None).await?;
+    wait_for(|| {
+        last_result(&seeding.handle, &first).is_some()
+            && last_result(&seeding.handle, &second).is_some()
+    })
+    .await?;
+    assert_eq!(first.announces(), 1);
+    assert_eq!(second.announces(), 1);
+
+    seeding.handle.shared().reannounce(Some(first.url.clone()));
+    wait_for(|| first.announces() == 2).await?;
+    assert_eq!(second.announces(), 1);
+
+    seeding.handle.shared().reannounce(None);
+    wait_for(|| first.announces() == 3 && second.announces() == 2).await?;
+
+    seeding.session.pause(&seeding.handle).await?;
+    seeding.handle.shared().reannounce(None);
+    Ok(())
+}

@@ -188,6 +188,8 @@ pub struct ManagedTorrentShared {
     /// The torrent's own trackers; announcers follow changes while the torrent is live.
     pub(crate) trackers: watch::Sender<HashSet<url::Url>>,
     pub(crate) tracker_statuses: TrackerStatuses,
+    /// Wakes running tracker announcers for manual re-announce.
+    pub(crate) reannounce: tokio::sync::broadcast::Sender<Option<url::Url>>,
     /// Stable per-torrent tracker `key` so `started` and `stopped` announces match.
     pub(crate) tracker_key: u32,
     pub peer_id: Id20,
@@ -218,6 +220,13 @@ impl ManagedTorrentShared {
     /// Announce state of each tracker announced to at least once; kept across pause and resume.
     pub fn tracker_statuses(&self) -> HashMap<url::Url, TrackerStatus> {
         self.tracker_statuses.snapshot()
+    }
+
+    /// Wakes the running announcer for `tracker`, or every tracker if `None`, to announce now.
+    ///
+    /// Has no effect while the torrent is not live.
+    pub fn reannounce(&self, tracker: Option<url::Url>) {
+        let _ = self.reannounce.send(tracker);
     }
 
     /// Whether peers for this torrent are looked up on the DHT. Private torrents never are.
