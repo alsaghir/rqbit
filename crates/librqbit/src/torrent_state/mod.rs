@@ -244,6 +244,17 @@ impl ManagedTorrentShared {
     }
 }
 
+/// Download progress state of one torrent piece.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PieceState {
+    /// Not downloaded and not currently requested.
+    Missing,
+    /// Currently requested from a peer.
+    Downloading,
+    /// Downloaded and hash-verified.
+    Have,
+}
+
 pub struct ManagedTorrent {
     // Static torrent configuration that doesn't change.
     pub shared: Arc<ManagedTorrentShared>,
@@ -297,6 +308,48 @@ impl ManagedTorrent {
 
     pub fn with_state<R>(&self, f: impl FnOnce(&ManagedTorrentState) -> R) -> R {
         f(&self.locked.read().state)
+    }
+
+    /// Snapshot of every piece's state, or `None` while the torrent has no chunk tracker.
+    pub fn piece_states(&self) -> Option<Vec<PieceState>> {
+        let g = self.locked.read();
+        match &g.state {
+            ManagedTorrentState::Paused(p) => {
+                let total = p.chunk_tracker.get_lengths().total_pieces() as usize;
+                let have = p.chunk_tracker.get_have_pieces().as_slice();
+                let mut states = Vec::with_capacity(total);
+                for index in 0..total {
+                    let state = if have.get(index).as_deref().copied().unwrap_or(false) {
+                        PieceState::Have
+                    } else {
+                        PieceState::Missing
+                    };
+                    states.push(state);
+                }
+                Some(states)
+            }
+            ManagedTorrentState::Live(l) => {
+                let guard = l.lock_read("piece_states");
+                let pieces = guard.pieces.as_ref()?;
+                let total = pieces.chunks().get_lengths().total_pieces() as usize;
+                let have = pieces.chunks().get_have_pieces().as_slice();
+                let mut states = vec![PieceState::Missing; total];
+                for (index, slot) in states.iter_mut().enumerate() {
+                    if have.get(index).as_deref().copied().unwrap_or(false) {
+                        *slot = PieceState::Have;
+                    }
+                }
+                for index in pieces.iter_inflight_pieces() {
+                    if let Some(slot) = states.get_mut(index.get() as usize)
+                        && *slot != PieceState::Have
+                    {
+                        *slot = PieceState::Downloading;
+                    }
+                }
+                Some(states)
+            }
+            _ => None,
+        }
     }
 
     pub(crate) fn with_state_mut<R>(&self, f: impl FnOnce(&mut ManagedTorrentState) -> R) -> R {

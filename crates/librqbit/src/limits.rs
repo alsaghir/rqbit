@@ -17,10 +17,15 @@ struct Limit {
     current_bps: std::sync::atomic::AtomicU32,
 }
 
+/// Minimum burst capacity: one standard 16 KiB BitTorrent block, so limits below 16 KiB/s
+/// throttle smoothly instead of failing with `InsufficientCapacity`.
+const MIN_BURST_BYTES: NonZeroU32 = NonZeroU32::new(16 * 1024).unwrap();
+
 impl Limit {
     fn new_inner(bps: Option<NonZeroU32>) -> Option<Arc<RateLimiter>> {
         let bps = bps?;
-        Some(Arc::new(RateLimiter::direct(Quota::per_second(bps))))
+        let quota = Quota::per_second(bps).allow_burst(bps.max(MIN_BURST_BYTES));
+        Some(Arc::new(RateLimiter::direct(quota)))
     }
 
     fn new(bps: Option<NonZeroU32>) -> Self {
@@ -95,5 +100,22 @@ impl Limits {
             upload_bps: self.get_upload_bps(),
             download_bps: self.get_download_bps(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn limit_below_block_size_allows_one_block() {
+        let limits = Limits::new(LimitsConfig {
+            download_bps: NonZeroU32::new(1024),
+            upload_bps: None,
+        });
+        limits
+            .prepare_for_download(NonZeroU32::new(16 * 1024).unwrap())
+            .await
+            .expect("16 KiB block should not fail with InsufficientCapacity");
     }
 }

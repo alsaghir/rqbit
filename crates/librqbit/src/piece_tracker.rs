@@ -97,6 +97,11 @@ impl PieceTracker {
         &self.chunks
     }
 
+    /// Iterates over piece indices currently in flight.
+    pub fn iter_inflight_pieces(&self) -> impl Iterator<Item = ValidPieceIndex> + '_ {
+        self.inflight.keys().copied()
+    }
+
     /// Consume the PieceTracker, requeuing any in-flight pieces.
     ///
     /// This is used when pausing a torrent - any pieces that were being downloaded
