@@ -90,7 +90,10 @@ pub use create_torrent_file::{CreateTorrentOptions, CreateTorrentResult, create_
 pub use dht;
 pub use librqbit_core::spawn_utils::spawn as librqbit_spawn;
 pub use listen::{ListenerMode, ListenerOptions};
-pub use peer_connection::PeerConnectionOptions;
+pub use peer_binary_protocol::extended::PeerExtendedMessageIds;
+pub use peer_connection::{
+    ExtendedHandshakeOverrides, PeerConnectionOptions, PeerProtocolCustomizer, PeerTransferPolicy,
+};
 pub use session::{
     AddTorrent, AddTorrentOptions, AddTorrentResponse, DhtSessionConfig, ListOnlyResponse,
     SUPPORTED_SCHEMES, Session, SessionOptions, SessionPersistenceConfig,
@@ -100,7 +103,11 @@ pub use torrent_state::{
     ManagedTorrent, ManagedTorrentShared, ManagedTorrentState, PieceState, TorrentMetadata,
     TorrentStats, TorrentStatsState,
 };
-pub use tracker_comms::{AnnounceResult, Announced, TrackerStatus};
+pub use tracker_comms::{
+    AnnounceResult, Announced, HttpTrackerAnnounce, HttpTrackerTransport, TrackerAnnounceAction,
+    TrackerAnnouncePolicy, TrackerCommsStats, TrackerCommsStatsState, TrackerRequestEvent,
+    TrackerStatus,
+};
 pub use type_aliases::FileInfos;
 
 pub use buffers::*;

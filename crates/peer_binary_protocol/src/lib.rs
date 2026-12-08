@@ -473,11 +473,12 @@ pub struct Handshake {
 
 impl Handshake {
     pub fn new(info_hash: Id20, peer_id: Id20) -> Handshake {
-        debug_assert_eq!(PSTR_BT1.len(), 19);
-
-        let mut reserved: u64 = 0;
         // supports extended messaging
-        reserved |= 1 << 20;
+        Self::with_reserved(info_hash, peer_id, 1 << 20)
+    }
+
+    pub fn with_reserved(info_hash: Id20, peer_id: Id20, reserved: u64) -> Handshake {
+        debug_assert_eq!(PSTR_BT1.len(), 19);
 
         Handshake {
             reserved,

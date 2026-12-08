@@ -23,7 +23,7 @@ use crate::{
     limits::{Limits, LimitsConfig},
     listen::{Accept, ListenerOptions},
     merge_streams::merge_streams,
-    peer_connection::PeerConnectionOptions,
+    peer_connection::{PeerConnectionOptions, PeerProtocolCustomizer, PeerTransferPolicy},
     read_buf::ReadBuf,
     session_persistence::{SessionPersistenceStore, json::JsonSessionPersistenceStore},
     session_stats::SessionStats,
@@ -152,6 +152,10 @@ pub struct Session {
     pub ipv4_only: bool,
     pub peer_limit: Option<usize>,
     client_name_and_version: String,
+    http_tracker_transport: Option<Arc<dyn tracker_comms::HttpTrackerTransport>>,
+    tracker_announce_policy: Option<Arc<dyn tracker_comms::TrackerAnnouncePolicy>>,
+    peer_protocol_customizer: Option<Arc<dyn PeerProtocolCustomizer>>,
+    peer_transfer_policy: Option<Arc<dyn PeerTransferPolicy>>,
 }
 
 /// A 40 character hex string is a v1 info hash. Checking the length alone
@@ -307,6 +311,14 @@ pub struct AddTorrentOptions {
     /// Announce only to `trackers`, ignoring those listed in the torrent or magnet link.
     #[serde(default)]
     pub replace_trackers: bool,
+
+    /// Optional per-torrent peer ID overriding the session's default `peer_id`.
+    #[serde(default)]
+    pub peer_id: Option<Id20>,
+
+    /// Opt-in override permitting DHT/LSD/PEX even when the torrent's private flag is set.
+    #[serde(default)]
+    pub allow_dht_on_private: bool,
 }
 
 pub struct ListOnlyResponse {
@@ -495,6 +507,18 @@ pub struct SessionOptions {
     /// Override the client name and version used in User-Agent headers and
     /// peer extended handshakes. Defaults to "rqbit X.Y.Z".
     pub client_name_and_version: Option<String>,
+
+    /// Optional custom HTTP/HTTPS tracker transport.
+    pub http_tracker_transport: Option<Arc<dyn tracker_comms::HttpTrackerTransport>>,
+
+    /// Optional policy customizing tracker announce counters, events, and interval scaling.
+    pub tracker_announce_policy: Option<Arc<dyn tracker_comms::TrackerAnnouncePolicy>>,
+
+    /// Optional customizer for peer-wire handshake reserved bits and BEP 10 extended handshakes.
+    pub peer_protocol_customizer: Option<Arc<dyn PeerProtocolCustomizer>>,
+
+    /// Optional policy controlling per-peer upload choking and piece advertisement.
+    pub peer_transfer_policy: Option<Arc<dyn PeerTransferPolicy>>,
 }
 
 impl Default for SessionOptions {
@@ -523,6 +547,10 @@ impl Default for SessionOptions {
             disable_local_service_discovery: false,
             ipv4_only: false,
             client_name_and_version: None,
+            http_tracker_transport: None,
+            tracker_announce_policy: None,
+            peer_protocol_customizer: None,
+            peer_transfer_policy: None,
         }
     }
 }
@@ -822,6 +850,10 @@ impl Session {
                 disable_trackers: opts.disable_trackers,
                 peer_limit: opts.peer_limit,
                 client_name_and_version,
+                http_tracker_transport: opts.http_tracker_transport,
+                tracker_announce_policy: opts.tracker_announce_policy,
+                peer_protocol_customizer: opts.peer_protocol_customizer,
+                peer_transfer_policy: opts.peer_transfer_policy,
 
                 #[cfg(feature = "disable-upload")]
                 _disable_upload: opts.disable_upload,
@@ -952,10 +984,6 @@ impl Session {
             .context("error reading handshake")?;
         trace!("received handshake from {addr}: {:?}", h);
 
-        if h.peer_id == self.peer_id {
-            bail!("seems like we are connecting to ourselves, ignoring");
-        }
-
         let (id, torrent) = self
             .db
             .read()
@@ -964,6 +992,10 @@ impl Session {
             .find(|(_, t)| t.info_hash() == h.info_hash)
             .map(|(id, t)| (*id, t.clone()))
             .with_context(|| format!("didn't find a matching torrent {:?}", h.info_hash))?;
+
+        if h.peer_id == torrent.shared().peer_id {
+            bail!("seems like we are connecting to ourselves, ignoring");
+        }
 
         let live = torrent
             .live_wait_initializing(Duration::from_secs(5))
@@ -1270,9 +1302,13 @@ impl Session {
         let (reannounce_tx, _) = tokio::sync::broadcast::channel(16);
         let tracker_key: u32 = rand::random();
 
+        let peer_id = opts.peer_id.unwrap_or(self.peer_id);
+        let allow_dht_on_private = opts.allow_dht_on_private;
+
         let make_peer_rx = || {
             self.make_peer_rx(
                 info_hash,
+                peer_id,
                 tracker_key,
                 trackers_tx.subscribe(),
                 tracker_statuses.clone(),
@@ -1281,6 +1317,7 @@ impl Session {
                 opts.force_tracker_interval,
                 opts.initial_peers.clone().unwrap_or_default(),
                 private,
+                allow_dht_on_private,
                 !opts.disable_dht,
             )
         };
@@ -1313,7 +1350,7 @@ impl Session {
                         "no known way to resolve peers (no DHT, no trackers, no initial_peers)",
                     )?;
                     let resolved_magnet = self
-                        .resolve_magnet(info_hash, peer_rx, &trackers, opts.peer_opts)
+                        .resolve_magnet(info_hash, peer_id, peer_rx, &trackers, opts.peer_opts)
                         .await?;
 
                     // Add back seen_peers into the peer stream, as we consumed some peers
@@ -1410,7 +1447,7 @@ impl Session {
                 reannounce: reannounce_tx,
                 tracker_key,
                 spawner: self.spawner.clone(),
-                peer_id: self.peer_id,
+                peer_id,
                 storage_factory,
                 ratelimits: Limits::new(opts.ratelimits),
                 dht_enabled: AtomicBool::new(!opts.disable_dht),
@@ -1424,6 +1461,7 @@ impl Session {
                     output_folder,
                     initial_peers: opts.initial_peers.clone().unwrap_or_default(),
                     peer_limit: opts.peer_limit.or(self.peer_limit),
+                    allow_dht_on_private,
                     #[cfg(feature = "disable-upload")]
                     _disable_upload: self._disable_upload,
                 },
@@ -1431,6 +1469,8 @@ impl Session {
                 session: Arc::downgrade(self),
                 magnet_name: name,
                 client_name_and_version: self.client_name_and_version.clone(),
+                peer_protocol_customizer: self.peer_protocol_customizer.clone(),
+                peer_transfer_policy: self.peer_transfer_policy.clone(),
             });
 
             let initializing = Arc::new(TorrentStateInitializing::new(
@@ -1589,6 +1629,7 @@ impl Session {
         let is_private = t.with_metadata(|m| m.info.info().private).unwrap_or(false);
         self.make_peer_rx(
             t.info_hash(),
+            t.shared().peer_id,
             t.shared().tracker_key,
             t.shared().trackers.subscribe(),
             t.shared().tracker_statuses.clone(),
@@ -1597,6 +1638,7 @@ impl Session {
             t.shared().options.force_tracker_interval,
             t.shared().options.initial_peers.clone(),
             is_private,
+            t.shared().options.allow_dht_on_private,
             t.shared().is_dht_enabled(),
         )
     }
@@ -1632,6 +1674,7 @@ impl Session {
     fn make_peer_rx(
         self: &Arc<Self>,
         info_hash: Id20,
+        peer_id: Id20,
         tracker_key: u32,
         trackers: watch::Receiver<HashSet<url::Url>>,
         tracker_statuses: TrackerStatuses,
@@ -1640,9 +1683,11 @@ impl Session {
         force_tracker_interval: Option<Duration>,
         initial_peers: Vec<SocketAddr>,
         is_private: bool,
+        allow_dht_on_private: bool,
         dht: bool,
     ) -> Option<PeerStream> {
-        let dht_rx = if is_private || !dht {
+        let restrict_private = is_private && !allow_dht_on_private;
+        let dht_rx = if restrict_private || !dht {
             None
         } else {
             self.dht.as_ref().map(|dht| {
@@ -1650,7 +1695,7 @@ impl Session {
             })
         };
 
-        let lsd_rx = if is_private {
+        let lsd_rx = if restrict_private {
             None
         } else {
             self.lsd.as_ref().map(|lsd| {
@@ -1664,7 +1709,7 @@ impl Session {
         };
         let tracker_rx = TrackerComms::start(
             info_hash,
-            self.peer_id,
+            peer_id,
             tracker_key,
             trackers,
             self.effective_trackers(is_private),
@@ -1674,6 +1719,8 @@ impl Session {
             force_tracker_interval,
             self.announce_port().unwrap_or(4240),
             self.reqwest_client.clone(),
+            self.http_tracker_transport.clone(),
+            self.tracker_announce_policy.clone(),
             self.udp_tracker_client.clone(),
         );
 
@@ -1702,7 +1749,13 @@ impl Session {
     fn stopped_announce_snapshot(
         &self,
         handle: &ManagedTorrentHandle,
-    ) -> Option<(Id20, u32, tracker_comms::TrackerCommsStats, Vec<url::Url>)> {
+    ) -> Option<(
+        Id20,
+        Id20,
+        u32,
+        tracker_comms::TrackerCommsStats,
+        Vec<url::Url>,
+    )> {
         if handle.live().is_none() || self.disable_trackers {
             return None;
         }
@@ -1719,6 +1772,7 @@ impl Session {
         };
         Some((
             handle.info_hash(),
+            handle.shared().peer_id,
             handle.shared().tracker_key,
             comms_stats,
             urls,
@@ -1727,17 +1781,25 @@ impl Session {
 
     async fn send_stopped(
         &self,
-        (info_hash, key, stats, urls): (Id20, u32, tracker_comms::TrackerCommsStats, Vec<url::Url>),
+        (info_hash, peer_id, key, stats, urls): (
+            Id20,
+            Id20,
+            u32,
+            tracker_comms::TrackerCommsStats,
+            Vec<url::Url>,
+        ),
     ) {
         const STOP_ANNOUNCE_TIMEOUT: Duration = Duration::from_secs(2);
         TrackerComms::announce_stopped(
             info_hash,
-            self.peer_id,
+            peer_id,
             key,
             self.announce_port().unwrap_or(4240),
             stats,
             urls,
             &self.reqwest_client,
+            self.http_tracker_transport.as_ref(),
+            self.tracker_announce_policy.as_ref(),
             &self.udp_tracker_client,
             STOP_ANNOUNCE_TIMEOUT,
         )
@@ -1804,12 +1866,13 @@ impl Session {
     async fn resolve_magnet(
         self: &Arc<Self>,
         info_hash: Id20,
+        peer_id: Id20,
         peer_rx: PeerStream,
         trackers: &[url::Url],
         peer_opts: Option<PeerConnectionOptions>,
     ) -> anyhow::Result<ResolveMagnetResult> {
         match read_metainfo_from_peer_receiver(
-            self.peer_id,
+            peer_id,
             info_hash,
             Default::default(),
             peer_rx,

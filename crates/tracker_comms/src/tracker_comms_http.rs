@@ -13,11 +13,10 @@ use librqbit_core::{
     hash_id::Id20,
 };
 
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrackerRequestEvent {
     Started,
     Stopped,
-    #[allow(dead_code)]
     Completed,
 }
 

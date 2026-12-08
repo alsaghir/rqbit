@@ -44,6 +44,7 @@ use crate::Session;
 use crate::chunk_tracker::ChunkTracker;
 use crate::file_info::FileInfo;
 use crate::limits::Limits;
+use crate::peer_connection::{PeerProtocolCustomizer, PeerTransferPolicy};
 use crate::session::TorrentId;
 use crate::spawn_utils::BlockingSpawner;
 use crate::storage::BoxStorageFactory;
@@ -120,6 +121,7 @@ pub(crate) struct ManagedTorrentOptions {
     pub output_folder: PathBuf,
     pub initial_peers: Vec<SocketAddr>,
     pub peer_limit: Option<usize>,
+    pub allow_dht_on_private: bool,
     #[cfg(feature = "disable-upload")]
     pub _disable_upload: bool,
 }
@@ -209,6 +211,8 @@ pub struct ManagedTorrentShared {
     pub(crate) magnet_name: Option<String>,
 
     pub(crate) client_name_and_version: String,
+    pub(crate) peer_protocol_customizer: Option<Arc<dyn PeerProtocolCustomizer>>,
+    pub(crate) peer_transfer_policy: Option<Arc<dyn PeerTransferPolicy>>,
 }
 
 impl ManagedTorrentShared {

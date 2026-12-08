@@ -36,6 +36,70 @@ use crate::tracker_comms_udp;
 use crate::tracker_comms_udp::UdpTrackerClient;
 use librqbit_core::hash_id::Id20;
 
+/// Structured fields for an HTTP/HTTPS tracker announce request.
+#[derive(Debug, Clone)]
+pub struct HttpTrackerAnnounce {
+    pub tracker_url: Url,
+    pub info_hash: Id20,
+    pub peer_id: Id20,
+    pub port: u16,
+    pub uploaded: u64,
+    pub downloaded: u64,
+    pub left: u64,
+    pub compact: bool,
+    pub no_peer_id: bool,
+    pub event: Option<tracker_comms_http::TrackerRequestEvent>,
+    pub numwant: Option<u32>,
+    pub key: u32,
+}
+
+/// Optional custom transport for HTTP/HTTPS tracker announces.
+///
+/// Implementations transmit the announce request and return the raw bencoded response body.
+pub trait HttpTrackerTransport: Send + Sync {
+    fn announce<'a>(
+        &'a self,
+        request: HttpTrackerAnnounce,
+    ) -> Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = Result<Vec<u8>, Box<dyn std::error::Error + Send + Sync>>,
+                > + Send
+                + 'a,
+        >,
+    >;
+}
+
+/// Action returned by [`TrackerAnnouncePolicy::prepare_announce`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrackerAnnounceAction {
+    /// Transmit the announce with these counters and event.
+    Send {
+        event: Option<tracker_comms_http::TrackerRequestEvent>,
+        uploaded: u64,
+        downloaded: u64,
+        left: u64,
+        /// Optional delay after which the announcer sends a follow-up `stopped` announce.
+        follow_up_stop_after: Option<Duration>,
+    },
+    /// Skip transmitting this announce.
+    Skip,
+}
+
+/// Optional hook customizing tracker announce counters, events, and interval scaling.
+pub trait TrackerAnnouncePolicy: Send + Sync {
+    fn prepare_announce(
+        &self,
+        info_hash: Id20,
+        requested_event: Option<tracker_comms_http::TrackerRequestEvent>,
+        stats: &TrackerCommsStats,
+    ) -> TrackerAnnounceAction;
+
+    fn adjust_interval(&self, _info_hash: Id20, tracker_interval: Duration) -> Duration {
+        tracker_interval
+    }
+}
+
 pub struct TrackerComms {
     info_hash: Id20,
     peer_id: Id20,
@@ -45,6 +109,8 @@ pub struct TrackerComms {
     // This MUST be set as trackers don't work with 0 port.
     announce_port: u16,
     reqwest_client: reqwest::Client,
+    http_transport: Option<Arc<dyn HttpTrackerTransport>>,
+    announce_policy: Option<Arc<dyn TrackerAnnouncePolicy>>,
     key: u32,
     statuses: TrackerStatuses,
 }
@@ -53,6 +119,7 @@ pub struct TrackerComms {
 struct Reply {
     interval: Duration,
     announced: Announced,
+    follow_up_stop_after: Option<Duration>,
 }
 
 #[derive(Default)]
@@ -209,6 +276,8 @@ impl TrackerComms {
         force_interval: Option<Duration>,
         announce_port: u16,
         reqwest_client: reqwest::Client,
+        http_transport: Option<Arc<dyn HttpTrackerTransport>>,
+        announce_policy: Option<Arc<dyn TrackerAnnouncePolicy>>,
         udp_client: UdpTrackerClient,
     ) -> Option<BoxStream<'static, SocketAddr>> {
         let initial = effective(&trackers.borrow_and_update());
@@ -232,6 +301,8 @@ impl TrackerComms {
                 tx,
                 announce_port,
                 reqwest_client,
+                http_transport,
+                announce_policy,
                 key,
                 statuses,
             });
@@ -323,15 +394,37 @@ impl TrackerComms {
         stats: TrackerCommsStats,
         trackers: impl IntoIterator<Item = Url>,
         reqwest_client: &reqwest::Client,
+        http_transport: Option<&Arc<dyn HttpTrackerTransport>>,
+        announce_policy: Option<&Arc<dyn TrackerAnnouncePolicy>>,
         udp_client: &UdpTrackerClient,
         timeout: Duration,
     ) {
-        let requests = trackers
-            .into_iter()
-            .filter_map(SupportedTracker::new)
-            .map(|tracker| {
-                let stats_ref = &stats;
-                async move {
+        let (uploaded, downloaded, left) = if let Some(policy) = announce_policy {
+            match policy.prepare_announce(
+                info_hash,
+                Some(tracker_comms_http::TrackerRequestEvent::Stopped),
+                &stats,
+            ) {
+                TrackerAnnounceAction::Skip => return,
+                TrackerAnnounceAction::Send {
+                    uploaded,
+                    downloaded,
+                    left,
+                    ..
+                } => (uploaded, downloaded, left),
+            }
+        } else {
+            (
+                stats.uploaded_bytes,
+                stats.downloaded_bytes,
+                stats.get_left_to_download_bytes(),
+            )
+        };
+        let requests =
+            trackers
+                .into_iter()
+                .filter_map(SupportedTracker::new)
+                .map(|tracker| async move {
                     match tracker {
                         SupportedTracker::Http(url) => {
                             if let Err(error) = announce_stopped_http(
@@ -340,8 +433,11 @@ impl TrackerComms {
                                 &peer_id,
                                 key,
                                 announce_port,
-                                stats_ref,
+                                uploaded,
+                                downloaded,
+                                left,
                                 reqwest_client,
+                                http_transport,
                             )
                             .await
                             {
@@ -355,7 +451,9 @@ impl TrackerComms {
                                 peer_id,
                                 key,
                                 announce_port,
-                                stats_ref,
+                                uploaded,
+                                downloaded,
+                                left,
                                 udp_client,
                             )
                             .await
@@ -364,8 +462,7 @@ impl TrackerComms {
                             }
                         }
                     }
-                }
-            });
+                });
         let _ = tokio::time::timeout(timeout, futures::future::join_all(requests)).await;
     }
 
@@ -407,8 +504,15 @@ impl TrackerComms {
     ) -> anyhow::Result<()> {
         trace!(url=%tracker_url, "starting monitor");
         let mut event = Some(tracker_comms_http::TrackerRequestEvent::Started);
+        let mut completed_sent = self.stats.get().is_completed();
+        let mut last_interval = Duration::from_secs(60);
 
         loop {
+            if event.is_none() && !completed_sent && self.stats.get().is_completed() {
+                completed_sent = true;
+                event = Some(tracker_comms_http::TrackerRequestEvent::Completed);
+            }
+
             let reply = (|| self.tracker_one_request_http(&tracker_url, event))
                 .retry(
                     ExponentialBuilder::new()
@@ -428,11 +532,32 @@ impl TrackerComms {
                 .context("this shouldn't fail")?;
 
             event = None;
-            let interval = self.force_tracker_interval.unwrap_or(reply.interval);
-            self.statuses
-                .record(&tracker_url, AnnounceResult::Ok(reply.announced), interval);
-            debug!("sleeping for {:?} after calling tracker", interval);
-            sleep_or_wake(interval, &wake).await;
+            if let Some(reply) = reply {
+                let raw_interval = self.force_tracker_interval.unwrap_or(reply.interval);
+                let interval = self
+                    .announce_policy
+                    .as_ref()
+                    .map(|p| p.adjust_interval(self.info_hash, raw_interval))
+                    .unwrap_or(raw_interval);
+                last_interval = interval;
+                self.statuses
+                    .record(&tracker_url, AnnounceResult::Ok(reply.announced), interval);
+                if let Some(delay) = reply.follow_up_stop_after {
+                    if !delay.is_zero() {
+                        sleep_or_wake(delay, &wake).await;
+                    }
+                    event = Some(tracker_comms_http::TrackerRequestEvent::Stopped);
+                    continue;
+                }
+                debug!("sleeping for {:?} after calling tracker", interval);
+                sleep_or_wake(interval, &wake).await;
+            } else {
+                debug!(
+                    "announce skipped by policy; sleeping for {:?}",
+                    last_interval
+                );
+                sleep_or_wake(last_interval, &wake).await;
+            }
         }
     }
 
@@ -440,37 +565,79 @@ impl TrackerComms {
         &self,
         tracker_url: &Url,
         event: Option<tracker_comms_http::TrackerRequestEvent>,
-    ) -> anyhow::Result<Reply> {
+    ) -> anyhow::Result<Option<Reply>> {
         let stats = self.stats.get();
-        let request = tracker_comms_http::TrackerRequest {
-            info_hash: &self.info_hash,
-            peer_id: &self.peer_id,
-            port: self.announce_port,
-            uploaded: stats.uploaded_bytes,
-            downloaded: stats.downloaded_bytes,
-            left: stats.get_left_to_download_bytes(),
-            compact: true,
-            no_peer_id: false,
-            event,
-            ip: None,
-            numwant: None,
-            key: Some(self.key),
-            trackerid: None,
+        let (event, uploaded, downloaded, left, follow_up_stop_after) =
+            if let Some(policy) = &self.announce_policy {
+                match policy.prepare_announce(self.info_hash, event, &stats) {
+                    TrackerAnnounceAction::Skip => return Ok(None),
+                    TrackerAnnounceAction::Send {
+                        event,
+                        uploaded,
+                        downloaded,
+                        left,
+                        follow_up_stop_after,
+                    } => (event, uploaded, downloaded, left, follow_up_stop_after),
+                }
+            } else {
+                (
+                    event,
+                    stats.uploaded_bytes,
+                    stats.downloaded_bytes,
+                    stats.get_left_to_download_bytes(),
+                    None,
+                )
+            };
+
+        let bytes = if let Some(transport) = &self.http_transport {
+            transport
+                .announce(HttpTrackerAnnounce {
+                    tracker_url: tracker_url.clone(),
+                    info_hash: self.info_hash,
+                    peer_id: self.peer_id,
+                    port: self.announce_port,
+                    uploaded,
+                    downloaded,
+                    left,
+                    compact: true,
+                    no_peer_id: false,
+                    event,
+                    numwant: None,
+                    key: self.key,
+                })
+                .await
+                .map_err(|e| anyhow::anyhow!("{e}"))?
+        } else {
+            let request = tracker_comms_http::TrackerRequest {
+                info_hash: &self.info_hash,
+                peer_id: &self.peer_id,
+                port: self.announce_port,
+                uploaded,
+                downloaded,
+                left,
+                compact: true,
+                no_peer_id: false,
+                event,
+                ip: None,
+                numwant: None,
+                key: Some(self.key),
+                trackerid: None,
+            };
+
+            let mut url = tracker_url.clone();
+
+            let mut queries = request.as_querystring();
+            if let Some(url_query) = url.query() {
+                queries.push_str(&format!("&{}", url_query));
+            }
+            url.set_query(Some(&queries));
+
+            let response: reqwest::Response = self.reqwest_client.get(url).send().await?;
+            if !response.status().is_success() {
+                anyhow::bail!("tracker responded with {:?}", response.status());
+            }
+            response.bytes().await?.to_vec()
         };
-
-        let mut url = tracker_url.clone();
-
-        let mut queries = request.as_querystring();
-        if let Some(url_query) = url.query() {
-            queries.push_str(&format!("&{}", url_query));
-        }
-        url.set_query(Some(&queries));
-
-        let response: reqwest::Response = self.reqwest_client.get(url).send().await?;
-        if !response.status().is_success() {
-            anyhow::bail!("tracker responded with {:?}", response.status());
-        }
-        let bytes = response.bytes().await?;
         if let Ok((error, _)) =
             bencode::from_bytes_with_rest::<tracker_comms_http::TrackerError>(&bytes)
         {
@@ -488,7 +655,7 @@ impl TrackerComms {
             self.tx.send(peer).await?;
             peers += 1;
         }
-        Ok(Reply {
+        Ok(Some(Reply {
             interval: Duration::from_secs(response.min_interval.unwrap_or(response.interval)),
             announced: Announced {
                 seeders: response.complete,
@@ -496,7 +663,8 @@ impl TrackerComms {
                 peers,
                 warning: response.warning_message.as_ref().map(|w| w.to_string()),
             },
-        })
+            follow_up_stop_after,
+        }))
     }
 
     async fn task_single_tracker_monitor_udp(
@@ -570,7 +738,18 @@ impl TrackerComms {
                 }
             };
             let (next, outcome) = match result {
-                Ok(reply) => (reply.interval, AnnounceResult::Ok(reply.announced)),
+                Ok(Some(reply)) => {
+                    let interval = self
+                        .announce_policy
+                        .as_ref()
+                        .map(|p| p.adjust_interval(self.info_hash, reply.interval))
+                        .unwrap_or(reply.interval);
+                    (interval, AnnounceResult::Ok(reply.announced))
+                }
+                Ok(None) => {
+                    sleep_interval = Some(sleep_interval.unwrap_or(Duration::from_secs(60)));
+                    continue;
+                }
                 Err(e) => (
                     sleep_interval.unwrap_or(Duration::from_secs(60)),
                     AnnounceResult::from_error(&e),
@@ -585,27 +764,56 @@ impl TrackerComms {
         &self,
         addr: SocketAddr,
         client: &UdpTrackerClient,
-    ) -> anyhow::Result<Reply> {
+    ) -> anyhow::Result<Option<Reply>> {
         use tracker_comms_udp::*;
 
         let stats = self.stats.get();
+        let default_event = match stats.torrent_state {
+            TrackerCommsStatsState::None => None,
+            TrackerCommsStatsState::Initializing => {
+                Some(tracker_comms_http::TrackerRequestEvent::Started)
+            }
+            TrackerCommsStatsState::Paused => {
+                Some(tracker_comms_http::TrackerRequestEvent::Stopped)
+            }
+            TrackerCommsStatsState::Live => {
+                if stats.is_completed() {
+                    Some(tracker_comms_http::TrackerRequestEvent::Completed)
+                } else {
+                    Some(tracker_comms_http::TrackerRequestEvent::Started)
+                }
+            }
+        };
+        let (event, uploaded, downloaded, left) = if let Some(policy) = &self.announce_policy {
+            match policy.prepare_announce(self.info_hash, default_event, &stats) {
+                TrackerAnnounceAction::Skip => return Ok(None),
+                TrackerAnnounceAction::Send {
+                    event,
+                    uploaded,
+                    downloaded,
+                    left,
+                    ..
+                } => (event, uploaded, downloaded, left),
+            }
+        } else {
+            (
+                default_event,
+                stats.uploaded_bytes,
+                stats.downloaded_bytes,
+                stats.get_left_to_download_bytes(),
+            )
+        };
         let request = AnnounceFields {
             info_hash: self.info_hash,
             peer_id: self.peer_id,
-            downloaded: stats.downloaded_bytes,
-            left: stats.get_left_to_download_bytes(),
-            uploaded: stats.uploaded_bytes,
-            event: match stats.torrent_state {
-                TrackerCommsStatsState::None => EVENT_NONE,
-                TrackerCommsStatsState::Initializing => EVENT_STARTED,
-                TrackerCommsStatsState::Paused => EVENT_STOPPED,
-                TrackerCommsStatsState::Live => {
-                    if stats.is_completed() {
-                        EVENT_COMPLETED
-                    } else {
-                        EVENT_STARTED
-                    }
-                }
+            downloaded,
+            left,
+            uploaded,
+            event: match event {
+                None => EVENT_NONE,
+                Some(tracker_comms_http::TrackerRequestEvent::Started) => EVENT_STARTED,
+                Some(tracker_comms_http::TrackerRequestEvent::Completed) => EVENT_COMPLETED,
+                Some(tracker_comms_http::TrackerRequestEvent::Stopped) => EVENT_STOPPED,
             },
             key: self.key,
             port: self.announce_port,
@@ -619,7 +827,7 @@ impl TrackerComms {
                     self.tx.send(addr).await.context("rx closed")?;
                 }
                 let sleep = response.interval.max(5);
-                Ok(Reply {
+                Ok(Some(Reply {
                     interval: Duration::from_secs(sleep as u64),
                     announced: Announced {
                         seeders: Some(response.seeders.into()),
@@ -627,7 +835,8 @@ impl TrackerComms {
                         peers,
                         warning: None,
                     },
-                })
+                    follow_up_stop_after: None,
+                }))
             }
             Err(e) => {
                 debug!(?addr, "error reading announce response: {e:#}");
@@ -637,22 +846,46 @@ impl TrackerComms {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn announce_stopped_http(
     tracker_url: &Url,
     info_hash: &Id20,
     peer_id: &Id20,
     key: u32,
     announce_port: u16,
-    stats: &TrackerCommsStats,
+    uploaded: u64,
+    downloaded: u64,
+    left: u64,
     reqwest_client: &reqwest::Client,
+    http_transport: Option<&Arc<dyn HttpTrackerTransport>>,
 ) -> anyhow::Result<()> {
+    if let Some(transport) = http_transport {
+        let _ = transport
+            .announce(HttpTrackerAnnounce {
+                tracker_url: tracker_url.clone(),
+                info_hash: *info_hash,
+                peer_id: *peer_id,
+                port: announce_port,
+                uploaded,
+                downloaded,
+                left,
+                compact: true,
+                no_peer_id: false,
+                event: Some(tracker_comms_http::TrackerRequestEvent::Stopped),
+                numwant: Some(0),
+                key,
+            })
+            .await
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        return Ok(());
+    }
     let request = tracker_comms_http::TrackerRequest {
         info_hash,
         peer_id,
         port: announce_port,
-        uploaded: stats.uploaded_bytes,
-        downloaded: stats.downloaded_bytes,
-        left: stats.get_left_to_download_bytes(),
+        uploaded,
+        downloaded,
+        left,
         compact: true,
         no_peer_id: false,
         event: Some(tracker_comms_http::TrackerRequestEvent::Stopped),
@@ -674,13 +907,16 @@ async fn announce_stopped_http(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn announce_stopped_udp(
     url: &Url,
     info_hash: Id20,
     peer_id: Id20,
     key: u32,
     announce_port: u16,
-    stats: &TrackerCommsStats,
+    uploaded: u64,
+    downloaded: u64,
+    left: u64,
     udp_client: &UdpTrackerClient,
 ) -> anyhow::Result<()> {
     let (host, port) = (
@@ -691,9 +927,9 @@ async fn announce_stopped_udp(
     let fields = || tracker_comms_udp::AnnounceFields {
         info_hash,
         peer_id,
-        downloaded: stats.downloaded_bytes,
-        left: stats.get_left_to_download_bytes(),
-        uploaded: stats.uploaded_bytes,
+        downloaded,
+        left,
+        uploaded,
         event: tracker_comms_udp::EVENT_STOPPED,
         key,
         port: announce_port,

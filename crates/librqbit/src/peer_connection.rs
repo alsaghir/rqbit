@@ -33,6 +33,55 @@ use crate::{
     type_aliases::{BoxAsyncReadVectored, BoxAsyncWrite},
 };
 
+/// Optional field overrides for the BEP 10 extended handshake sent to peers.
+#[derive(Debug, Clone)]
+pub struct ExtendedHandshakeOverrides {
+    /// Override `v` (client version string): `Some(Some(s))` sets it, `Some(None)` omits it.
+    pub v: Option<Option<String>>,
+    /// Override `reqq`: `Some(Some(n))` sets it, `Some(None)` omits it.
+    pub reqq: Option<Option<u32>>,
+    /// Override `p` (listen port): `Some(Some(port))` sets it, `Some(None)` omits it.
+    pub p: Option<Option<u32>>,
+    /// Override the `m` (supported extended message IDs) dictionary.
+    pub m: Option<PeerExtendedMessageIds>,
+    /// Whether to include the `yourip` field (default `true`).
+    pub include_yourip: bool,
+}
+
+impl Default for ExtendedHandshakeOverrides {
+    fn default() -> Self {
+        Self {
+            v: None,
+            reqq: None,
+            p: None,
+            m: None,
+            include_yourip: true,
+        }
+    }
+}
+
+/// Optional hook customizing per-torrent peer-wire handshake fields.
+pub trait PeerProtocolCustomizer: Send + Sync {
+    fn handshake_reserved_bytes(&self, _info_hash: Id20) -> u64 {
+        1 << 20
+    }
+
+    fn extended_handshake_overrides(&self, _info_hash: Id20) -> Option<ExtendedHandshakeOverrides> {
+        None
+    }
+}
+
+/// Optional hook controlling per-peer upload eligibility and piece advertisement.
+pub trait PeerTransferPolicy: Send + Sync {
+    fn can_upload_to_peer(&self, _info_hash: Id20, _addr: SocketAddr) -> bool {
+        true
+    }
+
+    fn should_advertise_pieces(&self, _info_hash: Id20) -> bool {
+        true
+    }
+}
+
 pub trait PeerConnectionHandler {
     fn on_connected(&self, _connection_time: Duration) {}
     fn should_send_bitfield(&self) -> bool;
@@ -46,6 +95,15 @@ pub trait PeerConnectionHandler {
     fn should_transmit_have(&self, id: ValidPieceIndex) -> bool;
     fn on_uploaded_bytes(&self, bytes: u32);
     fn read_chunk(&self, chunk: &ChunkInfo, buf: &mut [u8]) -> anyhow::Result<()>;
+    fn handshake_reserved_bytes(&self) -> u64 {
+        1 << 20
+    }
+    fn extended_handshake_overrides(&self) -> Option<ExtendedHandshakeOverrides> {
+        None
+    }
+    fn should_initial_unchoke(&self) -> bool {
+        true
+    }
     fn update_my_extended_handshake(
         &self,
         _handshake: &mut ExtendedHandshake<ByteBuf>,
@@ -176,7 +234,11 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
         );
 
         let mut write_buf = Box::new([0u8; MAX_MSG_LEN]);
-        let my_handshake = Handshake::new(self.info_hash, self.peer_id);
+        let my_handshake = Handshake::with_reserved(
+            self.info_hash,
+            self.peer_id,
+            self.handler.handshake_reserved_bytes(),
+        );
         let hlen = my_handshake.serialize_unchecked_len(&mut *write_buf);
         with_timeout(
             "writing handshake",
@@ -235,7 +297,11 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
             self.handler.on_connected(now.elapsed());
 
             let mut write_buf = Box::new([0u8; MAX_MSG_LEN]);
-            let handshake = Handshake::new(self.info_hash, self.peer_id);
+            let handshake = Handshake::with_reserved(
+                self.info_hash,
+                self.peer_id,
+                self.handler.handshake_reserved_bytes(),
+            );
             let hsz = handshake.serialize_unchecked_len(&mut *write_buf);
             with_timeout(
                 "writing",
@@ -302,12 +368,30 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
         let supports_extended = handshake_supports_extended;
 
         if supports_extended {
+            let overrides = self.handler.extended_handshake_overrides();
             let mut my_extended = ExtendedHandshake::new();
             my_extended.v = Some(ByteBuf(self.handler.client_name_and_version().as_bytes()));
             my_extended.yourip = Some(self.addr.ip().into());
             self.handler
                 .update_my_extended_handshake(&mut my_extended)
                 .map_err(Error::Anyhow)?;
+            if let Some(ref ov) = overrides {
+                if let Some(ref v_ov) = ov.v {
+                    my_extended.v = v_ov.as_deref().map(|s| ByteBuf(s.as_bytes()));
+                }
+                if let Some(reqq_ov) = ov.reqq {
+                    my_extended.reqq = reqq_ov;
+                }
+                if let Some(p_ov) = ov.p {
+                    my_extended.p = p_ov;
+                }
+                if let Some(m_ov) = ov.m {
+                    my_extended.m = m_ov;
+                }
+                if !ov.include_yourip {
+                    my_extended.yourip = None;
+                }
+            }
             let my_extended = Message::Extended(ExtendedMessage::Handshake(my_extended));
             trace!("sending extended handshake: {:?}", &my_extended);
             let esz = my_extended.serialize(&mut *write_buf, &Default::default)?;
@@ -339,14 +423,16 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
                 trace!("sent bitfield");
             }
 
-            let len = Message::Unchoke.serialize(&mut *write_buf, &Default::default)?;
-            with_timeout(
-                "writing",
-                rwtimeout,
-                write.write_all(&write_buf[..len]).map_err(Error::Write),
-            )
-            .await?;
-            trace!("sent unchoke");
+            if self.handler.should_initial_unchoke() {
+                let len = Message::Unchoke.serialize(&mut *write_buf, &Default::default)?;
+                with_timeout(
+                    "writing",
+                    rwtimeout,
+                    write.write_all(&write_buf[..len]).map_err(Error::Write),
+                )
+                .await?;
+                trace!("sent unchoke");
+            }
 
             let mut broadcast_closed = false;
 

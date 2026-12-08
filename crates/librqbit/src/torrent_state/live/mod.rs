@@ -680,6 +680,26 @@ impl TorrentStateLive {
     pub fn peer_id(&self) -> Id20 {
         self.shared.peer_id
     }
+
+    /// Re-evaluates upload choke state for every currently connected peer against the
+    /// session's [`crate::PeerTransferPolicy`], sending `Choke` or `Unchoke` immediately.
+    pub fn refresh_peer_chokes(&self) {
+        let Some(policy) = &self.shared.peer_transfer_policy else {
+            return;
+        };
+        let info_hash = self.shared.info_hash;
+        for entry in self.peers.states.iter() {
+            let addr = *entry.key();
+            if let PeerState::Live(live) = entry.value().get_state() {
+                let msg = if policy.can_upload_to_peer(info_hash, addr) {
+                    Message::Unchoke
+                } else {
+                    Message::Choke
+                };
+                let _ = live.tx.send(WriterRequest::Message(msg));
+            }
+        }
+    }
     pub(crate) fn file_ops(&self) -> FileOps<'_> {
         FileOps::new(&self.metadata.info, &*self.files, &self.metadata.file_infos)
     }
@@ -1099,7 +1119,9 @@ impl PeerConnectionHandler for &'_ PeerHandler {
             Message::Extended(ExtendedMessage::UtMetadata(UtMetadata::Request(
                 metadata_piece_id,
             ))) => {
-                if self.state.metadata.info.info().private {
+                if self.state.metadata.info.info().private
+                    && !self.state.shared.options.allow_dht_on_private
+                {
                     warn!(
                         id = self.state.shared.id,
                         info_hash = ?self.state.shared.info_hash,
@@ -1114,7 +1136,9 @@ impl PeerConnectionHandler for &'_ PeerHandler {
                 }
             }
             Message::Extended(ExtendedMessage::UtPex(pex)) => {
-                if self.state.metadata.info.info().private {
+                if self.state.metadata.info.info().private
+                    && !self.state.shared.options.allow_dht_on_private
+                {
                     warn!(
                         id = self.state.shared.id,
                         info_hash = ?self.state.shared.info_hash,
@@ -1192,7 +1216,10 @@ impl PeerConnectionHandler for &'_ PeerHandler {
             }
         }
 
-        if !self.state.metadata.info.info().private && hs.m.ut_pex.is_some() {
+        if (!self.state.metadata.info.info().private
+            || self.state.shared.options.allow_dht_on_private)
+            && hs.m.ut_pex.is_some()
+        {
             spawn_with_cancel(
                 debug_span!(
                     parent: self.state.shared.span.clone(),
@@ -1225,8 +1252,47 @@ impl PeerConnectionHandler for &'_ PeerHandler {
         Ok(())
     }
 
+    fn handshake_reserved_bytes(&self) -> u64 {
+        self.state
+            .shared
+            .peer_protocol_customizer
+            .as_ref()
+            .map(|c| c.handshake_reserved_bytes(self.state.shared.info_hash))
+            .unwrap_or(1 << 20)
+    }
+
+    fn extended_handshake_overrides(
+        &self,
+    ) -> Option<crate::peer_connection::ExtendedHandshakeOverrides> {
+        self.state
+            .shared
+            .peer_protocol_customizer
+            .as_ref()
+            .and_then(|c| c.extended_handshake_overrides(self.state.shared.info_hash))
+    }
+
+    fn should_initial_unchoke(&self) -> bool {
+        if self.state.torrent().options.disable_upload() {
+            return false;
+        }
+        self.state
+            .shared
+            .peer_transfer_policy
+            .as_ref()
+            .is_none_or(|p| p.can_upload_to_peer(self.state.shared.info_hash, self.addr))
+    }
+
     fn should_send_bitfield(&self) -> bool {
         if self.state.torrent().options.disable_upload() {
+            return false;
+        }
+        if self
+            .state
+            .shared
+            .peer_transfer_policy
+            .as_ref()
+            .is_some_and(|p| !p.should_advertise_pieces(self.state.shared.info_hash))
+        {
             return false;
         }
 
@@ -1238,7 +1304,14 @@ impl PeerConnectionHandler for &'_ PeerHandler {
         // such HAVEs out makes us look like a peer that doesn't report its progress, which
         // anti-leech tools (e.g. PeerBanHelper's ProgressCheatBlocker) take as a cheating
         // client and ban.
-        !self.state.shared.options.disable_upload()
+        if self.state.shared.options.disable_upload() {
+            return false;
+        }
+        self.state
+            .shared
+            .peer_transfer_policy
+            .as_ref()
+            .is_none_or(|p| p.should_advertise_pieces(self.state.shared.info_hash))
     }
 
     fn update_my_extended_handshake(
@@ -1486,6 +1559,16 @@ impl PeerHandler {
     fn on_download_request(&self, request: Request) -> anyhow::Result<()> {
         if self.state.torrent().options.disable_upload() {
             anyhow::bail!("upload disabled, but peer requested a piece")
+        }
+        if self
+            .state
+            .shared
+            .peer_transfer_policy
+            .as_ref()
+            .is_some_and(|p| !p.can_upload_to_peer(self.state.shared.info_hash, self.addr))
+        {
+            let _ = self.tx.send(WriterRequest::Message(Message::Choke));
+            return Ok(());
         }
 
         let piece_index = match self.state.lengths.validate_piece_index(request.index) {
